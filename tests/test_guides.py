@@ -209,6 +209,11 @@ class GuideCopyTests(unittest.TestCase):
         self.assertIn("Excel", stderr.getvalue())
 
     def test_importing_main_creates_or_modifies_nothing_in_respaldos(self):
+        # Run in an isolated workspace holding an empty respaldos/ so the test
+        # never depends on (or touches) the real backup directory's contents.
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, True)
+        os.mkdir(os.path.join(workspace, "respaldos"))
         script = (
             "import hashlib, os, sys\n"
             "def snap():\n"
@@ -224,13 +229,14 @@ class GuideCopyTests(unittest.TestCase):
             "        out[name] = (digest, stat.st_mtime, stat.st_size)\n"
             "    return out\n"
             "before = snap()\n"
+            f"sys.path.insert(0, {REPO_ROOT!r})\n"
             "import main\n"
             "after = snap()\n"
             "sys.exit(0 if before == after else 1)\n"
         )
         result = subprocess.run(
             [sys.executable, "-c", script],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=120)
+            cwd=workspace, capture_output=True, text=True, timeout=120)
         self.assertEqual(
             result.returncode, 0,
             f"importing main changed respaldos/: {result.stderr}")
