@@ -25,26 +25,32 @@ BASE_WORKBOOK = os.path.join(REPO_ROOT, "control-mensajeros-base.xlsx")
 
 REPORT_SHEET = "Sheet1"
 RESUMEN_SHEET = "Resumen"
-HEADERS = ("Cajero", "Concepto", "Número de Guia", "Ingresos")
+HEADERS = ("Cajero", "Concepto", "Número de Guia", "Ingresos", "Egresos",
+           "Observaciones")
 INGRESOS_FORMAT = '[$-10409]#,##0;\\(#,##0\\)'
 
 # Column layout of the real report (verified against control-mensajeros-dic-10).
 DEFAULT_COLUMNS = {
     "Cajero": "A",
     "Concepto": "H",
+    "Observaciones": "T",
     "Número de Guia": "V",
     "Ingresos": "AB",
+    "Egresos": "AC",
 }
 
 
 def default_movements():
     return [
         {"Cajero": "Ana ", "Concepto": "Venta mostrador",
-         "Número de Guia": 101, "Ingresos": 1500.5},
+         "Número de Guia": 101, "Ingresos": 1500.5, "Egresos": 0,
+         "Observaciones": "Pago en efectivo "},
         {"Cajero": "Beto", "Concepto": "Venta online",
-         "Número de Guia": 102, "Ingresos": 250},
+         "Número de Guia": 102, "Ingresos": 250, "Egresos": 300,
+         "Observaciones": None},
         {"Cajero": "Caro", "Concepto": "Venta telefono",
-         "Número de Guia": 103, "Ingresos": 0},
+         "Número de Guia": 103, "Ingresos": 0, "Egresos": 50,
+         "Observaciones": "Cliente nuevo"},
     ]
 
 
@@ -73,7 +79,7 @@ def write_report(path, *, header_row=11, columns=None, movements=None,
         for header, letter in columns.items():
             cell = sheet[f"{letter}{row}"]
             cell.value = movement[header]
-            if header == "Ingresos" and number_format:
+            if header in ("Ingresos", "Egresos") and number_format:
                 cell.number_format = number_format
         for coord, value in (extras or {}).get(offset, {}).items():
             sheet[coord] = value
@@ -115,31 +121,66 @@ class BuildResumenTests(unittest.TestCase):
                         cell.value, cell.number_format)
         return data
 
-    def test_resumen_header_row_is_exact_four_headers_in_order(self):
+    def resumen_headers(self):
+        sheet = load_workbook(self.path)[RESUMEN_SHEET]
+        return [sheet.cell(row=1, column=column).value
+                for column in range(1, len(HEADERS) + 1)]
+
+    def test_resumen_header_row_is_exact_six_headers_in_order(self):
         self.write_default_report()
         resumen.build_resumen(self.path)
-        sheet = load_workbook(self.path)[RESUMEN_SHEET]
+        self.assertEqual(self.resumen_headers(), list(HEADERS))
+        rows = read_resumen(self.path)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(len(row), 6)
+        first = default_movements()[0]
         self.assertEqual(
-            [sheet.cell(row=1, column=column).value for column in range(1, 5)],
-            list(HEADERS))
+            rows[0], [first[header] for header in HEADERS])
 
     def test_values_copied_verbatim_in_source_order(self):
         movements = [
             {"Cajero": "Ana ", "Concepto": "Venta mostrador",
-             "Número de Guia": 101, "Ingresos": 1500.5},
+             "Número de Guia": 101, "Ingresos": 1500.5, "Egresos": 0,
+             "Observaciones": "Pago en efectivo "},
             {"Cajero": "Beto", "Concepto": " Reembolso",
-             "Número de Guia": 102, "Ingresos": 250},
+             "Número de Guia": 102, "Ingresos": 250, "Egresos": 300,
+             "Observaciones": "Nota urgente"},
         ]
         write_report(self.path, movements=movements)
         result = resumen.build_resumen(self.path)
         self.assertEqual(result["rows"], 2)
         self.assertEqual(result["ingresos"], 1750.5)
+        self.assertEqual(result["egresos"], 300)
         rows = read_resumen(self.path)
-        self.assertEqual(rows[0], ["Ana ", "Venta mostrador", 101, 1500.5])
+        self.assertEqual(rows[0], list(movements[0].values()))
         self.assertIsInstance(rows[0][0], str)
         self.assertTrue(rows[0][0].endswith(" "))
         self.assertIsInstance(rows[0][2], int)
-        self.assertEqual(rows[1], ["Beto", " Reembolso", 102, 250])
+        self.assertEqual(rows[1], list(movements[1].values()))
+        self.assertTrue(rows[1][5].endswith("e"))
+
+    def test_empty_observaciones_stays_empty_not_none_string(self):
+        self.write_default_report()
+        resumen.build_resumen(self.path)
+        rows = read_resumen(self.path)
+        self.assertIsNone(rows[1][5])
+        self.assertEqual(rows[0][5], "Pago en efectivo ")
+        self.assertEqual(rows[2][5], "Cliente nuevo")
+
+    def test_egresos_copied_verbatim_and_formatted_in_its_column_only(self):
+        self.write_default_report()
+        result = resumen.build_resumen(self.path)
+        self.assertEqual(result["egresos"], 350)
+        rows = read_resumen(self.path)
+        self.assertEqual([row[4] for row in rows], [0, 300, 50])
+        self.assertIsInstance(rows[1][4], int)
+        sheet = load_workbook(self.path)[RESUMEN_SHEET]
+        for row in range(2, 5):
+            self.assertEqual(
+                sheet.cell(row=row, column=5).number_format, INGRESOS_FORMAT)
+        self.assertEqual(sheet["E1"].number_format, "General")
+        self.assertEqual(sheet["F2"].number_format, "General")
 
     def test_footer_rows_without_guia_are_dropped(self):
         footers = [("AD230", "Total Ingresos"), ("AD231", "Total Egresos"),
@@ -153,7 +194,7 @@ class BuildResumenTests(unittest.TestCase):
         for _, label in footers:
             self.assertNotIn(label, flattened)
 
-    def test_egreso_rows_are_kept_and_counted(self):
+    def test_egreso_tipo_rows_are_kept_and_counted(self):
         extras = {0: {"C12": "Egreso"}, 2: {"C14": "Egreso"}}
         self.write_default_report(extras=extras)
         result = resumen.build_resumen(self.path)
@@ -164,20 +205,18 @@ class BuildResumenTests(unittest.TestCase):
     def test_header_row_found_by_content_not_by_position(self):
         prelude = {
             "B1": "Basura", "D2": "otra basura",
-            "B3": "Cajero",  # decoy: only one of the four headers
+            "B3": "Cajero",  # decoy: only one of the six headers
         }
-        columns = {"Cajero": "B", "Concepto": "D",
-                   "Número de Guia": "F", "Ingresos": "J"}
+        columns = {"Cajero": "B", "Concepto": "D", "Observaciones": "F",
+                   "Número de Guia": "H", "Ingresos": "J", "Egresos": "M"}
         write_report(self.path, header_row=5, columns=columns, prelude=prelude)
         result = resumen.build_resumen(self.path)
         self.assertEqual(result["rows"], 3)
         rows = read_resumen(self.path)
         first = default_movements()[0]
-        self.assertEqual(
-            rows[0],
-            [first["Cajero"], first["Concepto"],
-             first["Número de Guia"], first["Ingresos"]])
+        self.assertEqual(rows[0], [first[header] for header in HEADERS])
         self.assertEqual(rows[2][2], 103)
+        self.assertEqual(self.resumen_headers(), list(HEADERS))
 
     def test_missing_sheet1_raises_error_naming_it(self):
         with self.assertRaises(ValueError) as context:
@@ -185,6 +224,22 @@ class BuildResumenTests(unittest.TestCase):
         message = str(context.exception)
         self.assertIn("Sheet1", message)
         self.assertIn(self.path.replace("\\", "\\\\"), message)
+
+    def test_missing_observaciones_header_raises_error_naming_it(self):
+        columns = dict(DEFAULT_COLUMNS)
+        del columns["Observaciones"]
+        write_report(self.path, columns=columns)
+        with self.assertRaises(ValueError) as context:
+            resumen.build_resumen(self.path)
+        self.assertIn("Observaciones", str(context.exception))
+
+    def test_missing_egresos_header_raises_error_naming_it(self):
+        columns = dict(DEFAULT_COLUMNS)
+        del columns["Egresos"]
+        write_report(self.path, columns=columns)
+        with self.assertRaises(ValueError) as context:
+            resumen.build_resumen(self.path)
+        self.assertIn("Egresos", str(context.exception))
 
     def test_missing_header_raises_error_naming_it(self):
         columns = dict(DEFAULT_COLUMNS)
@@ -216,6 +271,30 @@ class BuildResumenTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual([row[2] for row in rows], [101, 102])
 
+    def test_older_four_column_resumen_is_replaced_by_six_column_one(self):
+        self.write_default_report()
+        workbook = load_workbook(self.path)
+        stale = workbook.create_sheet(RESUMEN_SHEET)
+        for column, header in enumerate(
+                ("Cajero", "Concepto", "Número de Guia", "Ingresos"), 1):
+            stale.cell(row=1, column=column).value = header
+        stale["A2"] = "VIEJO"
+        stale["D2"] = 999
+        workbook.save(self.path)
+        before = self.snapshot()
+        resumen.build_resumen(self.path)
+        workbook = load_workbook(self.path)
+        self.assertEqual(
+            [sheet.title for sheet in workbook.worksheets].count(
+                RESUMEN_SHEET), 1)
+        self.assertEqual(self.resumen_headers(), list(HEADERS))
+        rows = read_resumen(self.path)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(len(row), 6)
+        self.assertNotIn("VIEJO", [value for row in rows for value in row])
+        self.assertEqual(self.snapshot(), before)
+
     def test_everything_outside_resumen_is_untouched(self):
         self.write_default_report(extras={1: {"C13": "Egreso"}})
         before = self.snapshot()
@@ -223,39 +302,24 @@ class BuildResumenTests(unittest.TestCase):
         after = self.snapshot()
         self.assertEqual(before, after)
 
-    def test_ingresos_number_format_applied_to_data_cells(self):
+    def test_ingresos_and_egresos_number_format_applied_to_data_cells(self):
         self.write_default_report()
         resumen.build_resumen(self.path)
         sheet = load_workbook(self.path)[RESUMEN_SHEET]
         for row in range(2, 5):
             self.assertEqual(
                 sheet.cell(row=row, column=4).number_format, INGRESOS_FORMAT)
+            self.assertEqual(
+                sheet.cell(row=row, column=5).number_format, INGRESOS_FORMAT)
         self.assertEqual(sheet["D1"].number_format, "General")
-
-    def test_save_permission_error_becomes_runtimeerror_and_leaves_file_intact(
-            self):
-        self.write_default_report()
-        digest_before = self.file_digest()
-        real_load = resumen.load_workbook
-
-        def fake_load(*args, **kwargs):
-            workbook = real_load(*args, **kwargs)
-            workbook.save = mock.Mock(
-                side_effect=PermissionError(13, "Permission denied"))
-            return workbook
-
-        with mock.patch.object(resumen, "load_workbook", fake_load):
-            with self.assertRaises(RuntimeError) as context:
-                resumen.build_resumen(self.path)
-        self.assertIn("Excel", str(context.exception))
-        self.assertEqual(self.file_digest(), digest_before)
+        self.assertEqual(sheet["E1"].number_format, "General")
 
     def test_text_ingresos_raises_valueerror_and_leaves_file_intact(self):
         movements = [
-            {"Cajero": "Ana", "Concepto": "Venta",
-             "Número de Guia": 101, "Ingresos": 100},
-            {"Cajero": "Beto", "Concepto": "Venta",
-             "Número de Guia": 102, "Ingresos": "1.500"},
+            {"Cajero": "Ana", "Concepto": "Venta", "Número de Guia": 101,
+             "Ingresos": 100, "Egresos": 0, "Observaciones": None},
+            {"Cajero": "Beto", "Concepto": "Venta", "Número de Guia": 102,
+             "Ingresos": "1.500", "Egresos": 0, "Observaciones": None},
         ]
         write_report(self.path, movements=movements)
         digest_before = self.file_digest()
@@ -268,10 +332,28 @@ class BuildResumenTests(unittest.TestCase):
         self.assertIn("1.500", message)
         self.assertEqual(self.file_digest(), digest_before)
 
+    def test_text_egresos_raises_valueerror_and_leaves_file_intact(self):
+        movements = [
+            {"Cajero": "Ana", "Concepto": "Venta", "Número de Guia": 101,
+             "Ingresos": 100, "Egresos": 0, "Observaciones": None},
+            {"Cajero": "Beto", "Concepto": "Venta", "Número de Guia": 102,
+             "Ingresos": 100, "Egresos": "40,50", "Observaciones": None},
+        ]
+        write_report(self.path, movements=movements)
+        digest_before = self.file_digest()
+        with self.assertRaises(ValueError) as context:
+            resumen.build_resumen(self.path)
+        message = str(context.exception)
+        self.assertIn("Egresos", message)
+        self.assertIn("Sheet1", message)
+        self.assertIn("13", message)
+        self.assertIn("40,50", message)
+        self.assertEqual(self.file_digest(), digest_before)
+
     def test_cli_text_ingresos_exits_non_zero_without_traceback(self):
         movements = [
-            {"Cajero": "Ana", "Concepto": "Venta",
-             "Número de Guia": 101, "Ingresos": "N/A"},
+            {"Cajero": "Ana", "Concepto": "Venta", "Número de Guia": 101,
+             "Ingresos": "N/A", "Egresos": 0, "Observaciones": None},
         ]
         write_report(self.path, movements=movements)
         stderr = io.StringIO()
@@ -297,23 +379,36 @@ class BuildResumenTests(unittest.TestCase):
         self.assertIn("no-such.xlsx", output)
         self.assertNotIn("Traceback", output)
 
+    def test_cli_prints_row_count_and_both_totals(self):
+        self.write_default_report()
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "argv", ["resumen.py", self.path]):
+            with contextlib.redirect_stdout(stdout):
+                resumen._cli()
+        output = stdout.getvalue()
+        self.assertIn("3 row(s)", output)
+        self.assertIn("Ingresos total 1750.5", output)
+        self.assertIn("Egresos total 350", output)
+        self.assertIn(f"Saved {self.path}", output)
+
     def test_zero_and_text_guia_values_are_kept_empty_guia_dropped(self):
         movements = [
             {"Cajero": "A", "Concepto": "V", "Número de Guia": 0,
-             "Ingresos": 10},
+             "Ingresos": 10, "Egresos": 0, "Observaciones": None},
             {"Cajero": "B", "Concepto": "V", "Número de Guia": "ABC-001",
-             "Ingresos": 20},
+             "Ingresos": 20, "Egresos": 0, "Observaciones": None},
             {"Cajero": "C", "Concepto": "V", "Número de Guia": "0",
-             "Ingresos": 30},
+             "Ingresos": 30, "Egresos": 0, "Observaciones": None},
             {"Cajero": "D", "Concepto": "V", "Número de Guia": None,
-             "Ingresos": 40},
+             "Ingresos": 40, "Egresos": 0, "Observaciones": None},
             {"Cajero": "E", "Concepto": "V", "Número de Guia": "",
-             "Ingresos": 50},
+             "Ingresos": 50, "Egresos": 0, "Observaciones": None},
         ]
         write_report(self.path, movements=movements)
         result = resumen.build_resumen(self.path)
         self.assertEqual(result["rows"], 3)
         self.assertEqual(result["ingresos"], 60)
+        self.assertEqual(result["egresos"], 0)
         rows = read_resumen(self.path)
         self.assertEqual([row[2] for row in rows], [0, "ABC-001", "0"])
         self.assertIsInstance(rows[2][2], str)
@@ -332,16 +427,11 @@ class BuildResumenTests(unittest.TestCase):
         self.assertEqual(
             [sheet.title for sheet in workbook.worksheets].count(
                 RESUMEN_SHEET), 1)
-        sheet = workbook[RESUMEN_SHEET]
-        self.assertEqual(
-            [sheet.cell(row=1, column=column).value for column in range(1, 5)],
-            list(HEADERS))
+        self.assertEqual(self.resumen_headers(), list(HEADERS))
         rows = read_resumen(self.path)
         self.assertEqual(len(rows), 3)
         first = default_movements()[0]
-        self.assertEqual(
-            rows[0], [first["Cajero"], first["Concepto"],
-                      first["Número de Guia"], first["Ingresos"]])
+        self.assertEqual(rows[0], [first[header] for header in HEADERS])
         self.assertEqual(self.snapshot(), before)
 
     def test_os_level_readonly_file_raises_runtimeerror_and_leaves_file_intact(
@@ -357,8 +447,8 @@ class BuildResumenTests(unittest.TestCase):
 
     def test_ingresos_format_on_every_data_cell(self):
         movements = [
-            {"Cajero": f"C{i}", "Concepto": "Venta",
-             "Número de Guia": 100 + i, "Ingresos": i * 100.5}
+            {"Cajero": f"C{i}", "Concepto": "Venta", "Número de Guia": 100 + i,
+             "Ingresos": i * 100.5, "Egresos": 0, "Observaciones": None}
             for i in range(1, 6)
         ]
         write_report(self.path, movements=movements)
@@ -367,6 +457,26 @@ class BuildResumenTests(unittest.TestCase):
         for row in range(2, 2 + len(movements)):
             self.assertEqual(
                 sheet.cell(row=row, column=4).number_format, INGRESOS_FORMAT)
+            self.assertEqual(
+                sheet.cell(row=row, column=5).number_format, INGRESOS_FORMAT)
+
+    def test_save_permission_error_becomes_runtimeerror_and_leaves_file_intact(
+            self):
+        self.write_default_report()
+        digest_before = self.file_digest()
+        real_load = resumen.load_workbook
+
+        def fake_load(*args, **kwargs):
+            workbook = real_load(*args, **kwargs)
+            workbook.save = mock.Mock(
+                side_effect=PermissionError(13, "Permission denied"))
+            return workbook
+
+        with mock.patch.object(resumen, "load_workbook", fake_load):
+            with self.assertRaises(RuntimeError) as context:
+                resumen.build_resumen(self.path)
+        self.assertIn("Excel", str(context.exception))
+        self.assertEqual(self.file_digest(), digest_before)
 
     def test_load_permission_error_becomes_runtimeerror_and_leaves_file_intact(
             self):

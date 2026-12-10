@@ -21,8 +21,12 @@ import main
 
 REPORT_SHEET = "Sheet1"
 RESUMEN_SHEET = "Resumen"
-HEADERS = ("Cajero", "Concepto", "Número de Guia", "Ingresos")
-INGRESOS_COLUMN = HEADERS.index("Ingresos") + 1
+# Destination column order chosen by the user: money together, observations
+# last. Columns are located in the source by exact header-name match, so this
+# order is also how the six values are looked up per source row.
+HEADERS = ("Cajero", "Concepto", "Número de Guia", "Ingresos", "Egresos",
+           "Observaciones")
+TOTAL_HEADERS = ("Ingresos", "Egresos")
 
 
 def _is_empty(value):
@@ -86,7 +90,7 @@ def build_resumen(workbook_path=None):
     workbook_path=None means today's backup path (same rule as main.backup_path).
     Movement rows keep their source order and values verbatim, including rows
     whose Tipo is Egreso. An existing Resumen sheet is replaced, so re-running
-    is idempotent. Returns {"rows": <int>, "ingresos": <sum of Ingresos>}.
+    is idempotent. Returns {"rows": <int>, "ingresos": <sum>, "egresos": <sum>}.
     """
     if workbook_path is None:
         workbook_path = main.backup_path(date.today())
@@ -108,33 +112,37 @@ def build_resumen(workbook_path=None):
             f"movement rows with a Número de Guia were found under the "
             f"header row {header_row}")
 
-    ingresos_format = sheet.cell(
-        row=movement_rows[0], column=columns["Ingresos"]).number_format
-
     data = []
-    total = 0
-    for row in movement_rows:
-        values = [sheet.cell(row=row, column=columns[header]).value
+    totals = dict.fromkeys(TOTAL_HEADERS, 0)
+    for source_row in movement_rows:
+        values = [sheet.cell(row=source_row, column=columns[header]).value
                   for header in HEADERS]
         data.append(values)
-        ingresos = values[INGRESOS_COLUMN - 1]
-        if not _is_empty(ingresos):
-            if not isinstance(ingresos, (int, float, Decimal)):
+        for header in TOTAL_HEADERS:
+            value = values[HEADERS.index(header)]
+            if _is_empty(value):
+                continue
+            if not isinstance(value, (int, float, Decimal)):
                 raise ValueError(
                     f"Sheet {REPORT_SHEET!r} in workbook {workbook_path!r}: "
-                    f"Ingresos value {ingresos!r} in row {row} of Sheet1 is "
-                    f"not numeric")
-            total += ingresos
+                    f"{header} value {value!r} in row {source_row} of "
+                    f"{REPORT_SHEET} is not numeric")
+            totals[header] += value
 
     if RESUMEN_SHEET in workbook.sheetnames:
         workbook.remove(workbook[RESUMEN_SHEET])
     resumen_sheet = workbook.create_sheet(RESUMEN_SHEET)
     resumen_sheet.append(HEADERS)
-    for values in data:
+    for source_row, values in zip(movement_rows, data):
         resumen_sheet.append(values)
-        resumen_sheet.cell(
-            row=resumen_sheet.max_row,
-            column=INGRESOS_COLUMN).number_format = ingresos_format
+        for header in HEADERS:
+            # Copy each source cell's own number format: the money columns
+            # keep their accounting format, Observaciones stays General.
+            resumen_sheet.cell(
+                row=resumen_sheet.max_row,
+                column=HEADERS.index(header) + 1).number_format = (
+                    sheet.cell(row=source_row,
+                               column=columns[header]).number_format)
     resumen_sheet.freeze_panes = "A2"
 
     try:
@@ -142,7 +150,8 @@ def build_resumen(workbook_path=None):
     except PermissionError as error:
         raise _excel_lock_error(workbook_path) from error
 
-    return {"rows": len(data), "ingresos": total}
+    return {"rows": len(data), "ingresos": totals["Ingresos"],
+            "egresos": totals["Egresos"]}
 
 
 def _cli():
@@ -159,7 +168,8 @@ def _cli():
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     print(f"Resumen: {summary['rows']} row(s), "
-          f"Ingresos total {summary['ingresos']}")
+          f"Ingresos total {summary['ingresos']}, "
+          f"Egresos total {summary['egresos']}")
     print(f"Saved {backup}")
 
 
